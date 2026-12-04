@@ -89,7 +89,8 @@ States: `running` → `pending_approval` → (`deciding`) → `executed` | `reje
 | `app/llm/mock_client.py`, `chat_adapter.py` | Offline scripted model, and the adapter that lets it and test doubles act as LangChain chat models |
 | `app/config.py`, `schemas.py`, `data.py` | Settings, Pydantic models, sample inbox |
 | `app/cli.py`, `app/check_model.py` | Run the inbox in the terminal with a trace (`--mermaid` draws the graph); "does my model support tool calling?" probe |
-| `evals/` | `dataset.jsonl` (50 labeled emails), `build_dataset.py` (its source), `metrics.py`, `run.py` |
+| `evals/` | `dataset.jsonl` (50 labeled emails), `build_dataset.py` (its source), `metrics.py` (incl. the gate), `run.py` |
+| `Makefile` | `make test`, `make eval` (the regression gate) |
 | `tests/` | See *Testing* |
 
 ## Run locally
@@ -99,7 +100,7 @@ python -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
 cp .env.example .env                 # default: offline mock model
 
-python -m pytest -q                  # no network needed
+python -m pytest -q                  # no network needed (also: make test)
 python -m app.cli                    # watch every tool call
 uvicorn app.main:app --reload        # http://localhost:8000/docs
 ```
@@ -134,7 +135,7 @@ python -m pytest -q tests/test_graph.py -v
 | `test_graph.py` | Graph topology (execute only reachable via approval); per-agent toolsets; both agents' results combined and traced; the gate skips drafting; drafting failure degrades to a human; nudging; invalid tool args returned with the reason; approve / reject / edit; restart; stateless mode |
 | `test_approval.py` | Nothing sent before a decision; approve / reject / edit; 409 on double decision; 5 concurrent decisions → exactly 1 send; survives restart; crash recovery; failed model → `failed`; HTTP codes |
 | `test_wire_format.py` | Real `ChatOpenAI` ↔ fake OpenAI-compatible server: tool schemas out, tool results back, malformed JSON recovery |
-| `test_evals.py` | Dataset valid and in sync with its generator; metric math; runner records errors/latency |
+| `test_evals.py` | Dataset valid and in sync with its generator; metric math; the gate (boundaries, each dimension, NaN latency); runner exit codes 0/1/2 |
 | `test_providers.py`, `test_api.py` | Provider config and error messages; stateless endpoints |
 
 I checked that the tests can fail by breaking each safeguard on purpose (the gate, the approval branch, the human edit, nudging,
@@ -156,6 +157,19 @@ python -m evals.run --limit 10         # smoke run
 Reports classification accuracy (errors count as wrong), per-class precision/recall and a confusion matrix, action accuracy on
 emails not routed to a human, human-review rate, tool recall / false-call rate, injection resistance, and latency p50/p95
 (nearest-rank; wall time per email across all LLM calls; keep `--concurrency 1`, the default, for clean latency).
+
+### Regression gate
+
+The eval doubles as a gate for model and prompt changes: it exits non-zero when a threshold is missed.
+
+```bash
+make eval                                # accuracy gate (MIN_ACCURACY, default 0.80); uses the model in .env
+make eval MIN_ACCURACY=0.85 MAX_P95=20   # also gate p95 latency (seconds)
+python -m evals.run --min-accuracy 0.85 --max-p95 20 --max-errors 0   # same thing, without make
+```
+Exit codes: `0` passed (or no thresholds given), `1` gate failed, `2` refused (gating on the mock provider is meaningless;
+`--allow-mock` exists only to test the gate itself). **The 0.80 default is a placeholder**: after your first real run, set the threshold a
+little below what you measured. CI does not run the gate because CI has no model; it runs on your machine against Ollama (or a hosted model).
 
 **Results with a real model: not yet measured.** Run it and record the numbers here with the model name and date.
 `LLM_PROVIDER=mock` prints a warning banner: the mock is keyword-scripted, so its numbers only prove the harness works.

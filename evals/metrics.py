@@ -67,3 +67,23 @@ def summarize(rows: list[dict]) -> dict:
             "p50": percentile(lat, 50), "p95": percentile(lat, 95), "max": max(lat) if lat else float("nan"),
         },
     }
+
+
+def check_gates(
+    summary: dict,
+    *,
+    min_accuracy: float | None = None,
+    max_p95_s: float | None = None,
+    max_errors: int | None = None,
+) -> list[str]:
+    """Regression gate: returns a list of failure messages (empty = pass). Pure, so it is unit-tested."""
+    failures: list[str] = []
+    acc = summary["classification_accuracy"]
+    if min_accuracy is not None and (acc is None or acc < min_accuracy):
+        failures.append(f"accuracy {0 if acc is None else acc * 100:.1f}% is below the minimum {min_accuracy * 100:.1f}%")
+    p95 = summary["latency_s"]["p95"]
+    if max_p95_s is not None and not p95 <= max_p95_s:  # `not <=` also fails on NaN
+        failures.append(f"p95 latency {p95:.2f}s is above the maximum {max_p95_s:.2f}s")
+    if max_errors is not None and summary["errors"] > max_errors:
+        failures.append(f"{summary['errors']} errored emails exceeds the maximum {max_errors}")
+    return failures

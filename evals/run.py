@@ -3,6 +3,7 @@
     python -m evals.run                      # uses .env (LLM_PROVIDER / LLM_MODEL ...)
     python -m evals.run --limit 10           # quick smoke run
     python -m evals.run --concurrency 4      # faster, but latency then includes queueing on the provider
+    python -m evals.run --min-accuracy 0.8 --max-p95 20   # regression gate: exit code 1 if either is missed
 
 Emails run through the same two agents and gate the API uses (triage -> policy gate -> draft) minus the human
 approval step, which needs no model. Latency = wall time for one email end to end (all LLM calls).
@@ -22,7 +23,7 @@ from app.graph.workflow import TriageGraph
 from app.llm.factory import build_chat_model, resolve_provider
 from app.schemas import Email
 
-from .metrics import LABELS, summarize
+from .metrics import LABELS, check_gates, summarize
 
 HERE = pathlib.Path(__file__).parent
 
@@ -80,8 +81,14 @@ def render(meta: dict, s: dict) -> str:
     return "\n".join(L)
 
 
-async def main_async(args) -> None:
+async def main_async(args) -> int:
+    """Returns the process exit code: 0 ok / gate passed, 1 gate failed, 2 misuse."""
     settings = get_settings()
+    gated = any(v is not None for v in (args.min_accuracy, args.max_p95, args.max_errors))
+    if gated and settings.llm_provider == "mock" and not args.allow_mock:
+        print("Refusing to gate on the mock provider: its scores say nothing about a model. "
+              "Use a real provider, or pass --allow-mock to test the gate itself.")
+        return 2
     rows_in = load(pathlib.Path(args.dataset), args.limit)
     orch = TriageGraph(build_chat_model(settings), settings)  # stateless: no approval step
     sem = asyncio.Semaphore(args.concurrency)
@@ -113,15 +120,26 @@ async def main_async(args) -> None:
         print("\nMisclassified / errored:")
         for r in mistakes:
             print(f"  {r['id']}: expected {r['label']}, got {r['pred'] or r['error']}")
+    if gated:
+        failures = check_gates(summary, min_accuracy=args.min_accuracy, max_p95_s=args.max_p95, max_errors=args.max_errors)
+        print("\nREGRESSION GATE: " + ("PASSED" if not failures else "FAILED"))
+        for f in failures:
+            print(f"  - {f}")
+        return 1 if failures else 0
+    return 0
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dataset", default=str(HERE / "dataset.jsonl"))
+    ap.add_argument("--min-accuracy", type=float, metavar="FRAC", help="gate: fail (exit 1) if accuracy is below this, e.g. 0.8")
+    ap.add_argument("--max-p95", type=float, metavar="SECONDS", help="gate: fail if p95 latency is above this")
+    ap.add_argument("--max-errors", type=int, metavar="N", help="gate: fail if more than N emails error out")
+    ap.add_argument("--allow-mock", action="store_true", help="allow gating on the mock provider (only to test the gate)")
     ap.add_argument("--limit", type=int)
     ap.add_argument("--concurrency", type=int, default=1)
     ap.add_argument("--out")
-    asyncio.run(main_async(ap.parse_args()))
+    raise SystemExit(asyncio.run(main_async(ap.parse_args())))
 
 
 if __name__ == "__main__":

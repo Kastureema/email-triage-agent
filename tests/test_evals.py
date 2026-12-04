@@ -108,3 +108,53 @@ async def test_run_one_records_prediction_latency_and_errors():
     assert ok["latency_s"] >= 0 and ok["error"] is None
     bad = await run_one(Stub(fail=True), raw)
     assert bad["pred"] is None and "RuntimeError" in bad["error"]
+
+
+# --- regression gate ---------------------------------------------------------------------------------
+from evals.metrics import check_gates  # noqa: E402
+
+
+def S(acc=0.9, p95=2.0, errors=0):
+    return {"classification_accuracy": acc, "latency_s": {"p95": p95}, "errors": errors}
+
+
+def test_gate_passes_at_or_above_thresholds():
+    assert check_gates(S(), min_accuracy=0.9, max_p95_s=2.0, max_errors=0) == []  # boundaries are inclusive
+
+
+def test_gate_fails_each_dimension_independently():
+    assert len(check_gates(S(acc=0.89), min_accuracy=0.9)) == 1
+    assert len(check_gates(S(p95=2.01), max_p95_s=2.0)) == 1
+    assert len(check_gates(S(errors=1), max_errors=0)) == 1
+    assert len(check_gates(S(acc=0.1, p95=99, errors=5), min_accuracy=0.9, max_p95_s=2, max_errors=0)) == 3
+
+
+def test_gate_without_thresholds_never_fails_and_nan_latency_fails_a_latency_gate():
+    assert check_gates(S(acc=0.0, p95=999, errors=50)) == []
+    assert check_gates(S(p95=float("nan")), max_p95_s=5) != []
+
+
+def _args(**kw):
+    import argparse
+    base = dict(dataset=str(DATASET), limit=10, concurrency=1, out="/tmp/_gate_test.json", min_accuracy=None,
+                max_p95=None, max_errors=None, allow_mock=False)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+async def test_runner_refuses_to_gate_on_the_mock_provider(monkeypatch):
+    from evals.run import main_async
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    from app.config import get_settings
+    get_settings.cache_clear()
+    assert await main_async(_args(min_accuracy=0.5)) == 2
+
+
+async def test_runner_exit_codes_with_allow_mock(monkeypatch):
+    from evals.run import main_async
+    monkeypatch.setenv("LLM_PROVIDER", "mock")
+    from app.config import get_settings
+    get_settings.cache_clear()
+    assert await main_async(_args(min_accuracy=0.0, allow_mock=True)) == 0
+    assert await main_async(_args(min_accuracy=0.999, allow_mock=True)) == 1
+    assert await main_async(_args()) == 0  # no thresholds: report only, always 0
