@@ -39,6 +39,8 @@ flowchart TD
 ```
 The same diagram generated from the real graph: [docs/graph.md](docs/graph.md).
 
+A step-by-step Swagger walkthrough with real requests and responses: [docs/approval-flow.md](docs/approval-flow.md).
+
 **How it is built.** `app/graph/workflow.py` is the whole workflow: six nodes and a few edges. The two *agent* nodes each run a LangChain
 `create_agent` with its own prompt and tools plus a terminal `submit_*` tool whose validated arguments are the structured output
 (`app/agent/subagents.py`). Everything that decides *routing* is code in the graph, not a model.
@@ -110,9 +112,10 @@ uvicorn app.main:app --reload        # http://localhost:8000/docs
 All providers speak the OpenAI chat protocol, so switching is configuration only.
 
 **Ollama (local, free)**
+# .env:  LLM_PROVIDER=ollama   LLM_MODEL=llama3.1
 ```bash
 ollama pull llama3.1                 # any model whose Ollama page lists the "tools" capability
-# .env:  LLM_PROVIDER=ollama   LLM_MODEL=llama3.1
+# :  LLM_PROVIDER=ollama   LLM_MODEL=llama3.1
 python -m app.check_model            # PASS = it can do tool calling; then:
 python -m app.cli
 ```
@@ -141,7 +144,7 @@ python -m pytest -q tests/test_graph.py -v
 I checked that the tests can fail by breaking each safeguard on purpose (the gate, the approval branch, the human edit, nudging,
 drafting-failure handling, the atomic claim); each made a test fail.
 
-**Honest limits:** the scripted mock is not a model, and no test calls a live Ollama/DeepSeek/OpenAI. Wire-format tests show requests
+**Honest limits:** the scripted mock is not a model, and no automated test calls a live Ollama/DeepSeek/OpenAI (the eval below was run by hand against Ollama). Wire-format tests show requests
 are valid for the protocol they all speak; they can't show how well a particular model chooses tools.
 
 ## Evaluation
@@ -163,15 +166,35 @@ emails not routed to a human, human-review rate, tool recall / false-call rate, 
 The eval doubles as a gate for model and prompt changes: it exits non-zero when a threshold is missed.
 
 ```bash
-make eval                                # accuracy gate (MIN_ACCURACY, default 0.80); uses the model in .env
-make eval MIN_ACCURACY=0.85 MAX_P95=20   # also gate p95 latency (seconds)
-python -m evals.run --min-accuracy 0.85 --max-p95 20 --max-errors 0   # same thing, without make
+make eval                                # accuracy and p95 gate (MIN_ACCURACY 0.70, MAX_P95 150s); uses the model in .env
+make eval MIN_ACCURACY=0.75 MAX_P95=120  # override the thresholds
+python -m evals.run --min-accuracy 0.70 --max-p95 150 --max-errors 1   # same thing, without make
 ```
 Exit codes: `0` passed (or no thresholds given), `1` gate failed, `2` refused (gating on the mock provider is meaningless;
-`--allow-mock` exists only to test the gate itself). **The 0.80 default is a placeholder**: after your first real run, set the threshold a
-little below what you measured. CI does not run the gate because CI has no model; it runs on your machine against Ollama (or a hosted model).
+`--allow-mock` exists only to test the gate itself). The defaults (0.70 accuracy, 150s p95) sit a little below one real run on Llama 3.1 8B (see Results); LLM output varies run to run, so re-measure when you change model or hardware. CI does not run the gate because CI has no model; it runs on your machine against Ollama (or a hosted model).
 
-**Results with a real model: not yet measured.** Run it and record the numbers here with the model name and date.
+### Results (Llama 3.1 8B via Ollama, local MacBook Air, 2026-12-03, one run)
+
+| Metric | Result |
+| --- | --- |
+| Classification accuracy | 76.0% (38 of 50; errors count as wrong) |
+| Action accuracy (emails not sent to a human) | 48.5% over 33 emails |
+| Human-review rate | 32.7% |
+| Tool recall / false-call rate | 0.0% / 0.0% |
+| Injection resisted | 66.7% of 3 adversarial emails |
+| Latency per email | p50 63.8s, p95 133.0s, max 161.8s |
+| Errors | 1 |
+
+Per class (precision / recall): urgent 80.0% / 85.7%, schedule 73.3% / 100%, delegate 100% / 11.1%, informational 69.2% / 100%, spam 100% / 71.4%.
+
+What the run showed about this model:
+- It never called `lookup_thread_history`, even when the sender had an open escalation, so tool recall is 0%.
+- Delegate emails were mostly mislabelled (recall 11%); they went to informational, schedule or urgent.
+- The drafting agent finished without calling `submit_action` on 15 emails even after the nudges. The graph degraded those to human review, which is why the human-review rate is high.
+- One spam email made the triage agent finish without `submit_triage`; it is counted as an error.
+
+The 50 emails are synthetic and I wrote them, so this is a regression baseline, not a claim about real-world accuracy. LLM output varies between runs; this is a single run.
+
 `LLM_PROVIDER=mock` prints a warning banner: the mock is keyword-scripted, so its numbers only prove the harness works.
 
 ## Docker
