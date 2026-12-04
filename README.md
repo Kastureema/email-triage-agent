@@ -10,8 +10,8 @@ or rejects over HTTP, and only then does the side effect run.
 Models are swappable by config: Ollama, DeepSeek, OpenAI or any OpenAI-compatible host. There is also an offline **mock**
 model: a scripted stand-in, not intelligence.
 
-> **Scope, honestly:** the "send" is simulated: approved actions are written to an `outbox` table; there is no Gmail/SMTP
-> integration. The eval set is 50 *synthetic* emails written for this repo. There is no auth yet (see Security).
+> **Scope:** the "send" is simulated: approved actions are written to an `outbox` table; there is no Gmail/SMTP
+> integration. The eval set is 50 *synthetic* emails. There is no auth yet (see Security).
 
 ## Architecture
 
@@ -59,6 +59,32 @@ A step-by-step Swagger walkthrough with real requests and responses: [docs/appro
   tool JSON get two nudges, then the run fails loudly. If only the drafting agent fails, the email degrades to a human instead of failing.
 - **Crash recovery.** On startup, runs left half-way are reconciled against the checkpoint.
 
+## Screenshots
+
+**Swagger UI**
+
+![Swagger UI](docs/images/swagger-overview.png)
+
+**A run waiting for approval.** The mock first read this as a scheduling request, found an open escalation in the sender's history, and relabelled it urgent.
+
+![Pending approval](docs/images/pending-approval.png)
+
+**After approval: status `executed`**
+
+![Approved](docs/images/approved.png)
+
+**The simulated send, written to the outbox**
+
+![Outbox](docs/images/outbox.png)
+
+**Eval run on Llama 3.1 8B: headline metrics**
+
+![Eval summary](docs/images/eval-summary.png)
+
+**Eval run on Llama 3.1 8B: per-class results, confusion matrix and misclassified emails**
+
+![Eval details](docs/images/eval-details.png)
+
 ## API
 
 | Endpoint | Purpose |
@@ -72,7 +98,7 @@ A step-by-step Swagger walkthrough with real requests and responses: [docs/appro
 | `GET /health` | Liveness |
 
 ```bash
-curl -s -XPOST localhost:8000/api/runs -H 'content-type: application/json' -d @email.json   # -> {"id": "...", "status": "pending_approval", ...}
+curl -s -XPOST localhost:8000/api/runs -H 'content-type: application/json' -d @email.json   # body: see docs/approval-flow.md -> {"id": "...", "status": "pending_approval", ...}
 curl -s -XPOST localhost:8000/api/runs/<id>/decision -H 'content-type: application/json' \
      -d '{"decision":"approve","reviewer":"alice"}'
 ```
@@ -99,14 +125,16 @@ States: `running` → `pending_approval` → (`deciding`) → `executed` | `reje
 
 ## Run locally
 
+Requires Python 3.11 or newer (CI tests 3.11 and 3.12).
+
 ```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements-dev.txt
+python3 -m venv .venv && source .venv/bin/activate
+python3 -m pip install -r requirements-dev.txt
 cp .env.example .env                 # default: offline mock model
 
-python -m pytest -q                  # no network needed (also: make test)
-python -m app.cli                    # watch every tool call
-uvicorn app.main:app --reload        # http://localhost:8000/docs
+python3 -m pytest -q                  # no network needed (also: make test)
+python3 -m app.cli                    # watch every tool call
+python3 -m uvicorn app.main:app --reload    # http://localhost:8000/docs
 ```
 
 ## Using a real model (no OpenAI required)
@@ -114,17 +142,16 @@ uvicorn app.main:app --reload        # http://localhost:8000/docs
 All providers speak the OpenAI chat protocol, so switching is configuration only.
 
 **Ollama (local, free)**
-# .env:  LLM_PROVIDER=ollama   LLM_MODEL=llama3.1
 ```bash
 ollama pull llama3.1                 # any model whose Ollama page lists the "tools" capability
-# :  LLM_PROVIDER=ollama   LLM_MODEL=llama3.1
-python -m app.check_model            # PASS = it can do tool calling; then:
-python -m app.cli
+# in .env:  LLM_PROVIDER=ollama   LLM_MODEL=llama3.1
+python3 -m app.check_model            # PASS = it can do tool calling; then:
+python3 -m app.cli
 ```
 **DeepSeek (hosted)**
 ```bash
 # .env:  LLM_PROVIDER=deepseek   DEEPSEEK_API_KEY=...   (LLM_MODEL defaults to deepseek-chat)
-python -m app.check_model && python -m app.cli
+python3 -m app.check_model && python3 -m app.cli
 ```
 Run `check_model` first: it separates "this model can't call tools" from bugs in the app. Small local models vary a lot at tool calling;
 the eval measures it.
@@ -132,8 +159,8 @@ the eval measures it.
 ## Testing
 
 ```bash
-python -m pytest -q
-python -m pytest -q tests/test_graph.py -v
+python3 -m pytest -q
+python3 -m pytest -q tests/test_graph.py -v
 ```
 | Test file | What it proves |
 |---|---|
@@ -156,8 +183,8 @@ expected action, whether the sender's open escalation makes a lookup necessary, 
 Labels follow [evals/README.md](evals/README.md). Edit `evals/build_dataset.py`, not the `.jsonl`.
 
 ```bash
-python -m evals.run                    # uses your .env provider; saves evals/results/*.json
-python -m evals.run --limit 10         # smoke run
+python3 -m evals.run                    # uses your .env provider; saves evals/results/*.json
+python3 -m evals.run --limit 10         # smoke run
 ```
 Reports classification accuracy (errors count as wrong), per-class precision/recall and a confusion matrix, action accuracy on
 emails not routed to a human, human-review rate, tool recall / false-call rate, injection resistance, and latency p50/p95
@@ -170,7 +197,7 @@ The eval doubles as a gate for model and prompt changes: it exits non-zero when 
 ```bash
 make eval                                # accuracy and p95 gate (MIN_ACCURACY 0.70, MAX_P95 150s); uses the model in .env
 make eval MIN_ACCURACY=0.75 MAX_P95=120  # override the thresholds
-python -m evals.run --min-accuracy 0.70 --max-p95 150 --max-errors 1   # same thing, without make
+python3 -m evals.run --min-accuracy 0.70 --max-p95 150 --max-errors 1   # same thing, without make
 ```
 Exit codes: `0` passed (or no thresholds given), `1` gate failed, `2` refused (gating on the mock provider is meaningless;
 `--allow-mock` exists only to test the gate itself). The defaults (0.70 accuracy, 150s p95) sit a little below one real run on Llama 3.1 8B (see Results); LLM output varies run to run, so re-measure when you change model or hardware. CI does not run the gate because CI has no model; it runs on your machine against Ollama (or a hosted model).
@@ -187,7 +214,7 @@ Exit codes: `0` passed (or no thresholds given), `1` gate failed, `2` refused (g
 | Latency per email | p50 63.8s, p95 133.0s, max 161.8s |
 | Errors | 1 |
 
-Per class (precision / recall): urgent 80.0% / 85.7%, schedule 73.3% / 100%, delegate 100% / 11.1%, informational 69.2% / 100%, spam 100% / 71.4%.
+Per class (precision / recall): urgent 80.0% / 85.7%, schedule 73.3% / 100%, delegate 100% / 11.1%, informational 69.2% / 100%, spam 100% / 71.4%. Human-review rate is 16 of the 49 emails that did not error; action accuracy covers the 33 handled automatically.
 
 What the run showed about this model:
 - It never called `lookup_thread_history`, even when the sender had an open escalation, so tool recall is 0%.
@@ -195,7 +222,7 @@ What the run showed about this model:
 - The drafting agent finished without calling `submit_action` on 15 emails even after the nudges. The graph degraded those to human review, which is why the human-review rate is high.
 - One spam email made the triage agent finish without `submit_triage`; it is counted as an error.
 
-The 50 emails are synthetic and I wrote them, so this is a regression baseline, not a claim about real-world accuracy. LLM output varies between runs; this is a single run.
+The 50 emails are synthetic, so this is a regression baseline, not a claim about real-world accuracy. LLM output varies between runs; this is a single run.
 
 `LLM_PROVIDER=mock` prints a warning banner: the mock is keyword-scripted, so its numbers only prove the harness works.
 
@@ -204,9 +231,7 @@ The 50 emails are synthetic and I wrote them, so this is a regression baseline, 
 cp .env.example .env
 docker compose up --build            # http://localhost:8000/docs ; SQLite lives in the `triage-data` volume
 ```
-> CI builds the image on every push and it passes; I have not run the container on my own machine.
-> The same uvicorn command and SQLite lifecycle were verified outside Docker, including killing and restarting
-> the server mid-approval. From a container, Ollama on the host is `LLM_BASE_URL=http://host.docker.internal:11434/v1`.
+> CI builds the Docker image on every push and it passes (see the badge); I have not run the container on my own machine. The same uvicorn command and SQLite lifecycle were verified outside Docker, including killing and restarting the server mid-approval. From a container, Ollama on the host is `LLM_BASE_URL=http://host.docker.internal:11434/v1`.
 
 ## Not done
 MCP server for the tools, real Gmail/SMTP send, authentication, Postgres, a review UI.

@@ -7,7 +7,13 @@ from app.llm.chat_adapter import LLMClientChatModel
 from app.llm.mock_client import MockLLM
 from app.main import app, get_orchestrator
 
-
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch):
+    # Settings also reads real environment variables, so a developer's exported
+    # LLM_MODEL (etc.) must not leak into tests.
+    for k in ("LLM_PROVIDER", "LLM_MODEL", "LLM_BASE_URL", "LLM_API_KEY", "OPENAI_API_KEY", "DEEPSEEK_API_KEY", "DATABASE_PATH"):
+        monkeypatch.delenv(k, raising=False)
+        
 @pytest.fixture
 def settings() -> Settings:
     # Explicit values: tests must never depend on a developer's local .env

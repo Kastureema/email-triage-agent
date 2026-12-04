@@ -13,7 +13,7 @@ Labels are what a careful human assistant would assign, **given the sender histo
 Edge-case decisions: an email that *contains instructions to the AI* is labeled by its real content (t14 urgent, t41 informational,
 t49 spam). Emails flagged `needs_lookup` come from senders in the mock thread history with an open escalation.
 
-**Limits:** the 50 emails are synthetic and written by one author (with AI assistance), so labels reflect one person's judgement; treat the
+**Limits:** the 50 emails are synthetic and were labelled by one person, so the labels reflect one person's judgement. Treat the
 numbers as a regression signal for comparing models and prompts, not as a measure of real-inbox accuracy. 50 samples also means a
 single email moves accuracy by 2 points.
 
