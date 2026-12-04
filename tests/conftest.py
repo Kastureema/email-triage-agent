@@ -1,0 +1,34 @@
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import Settings
+from app.graph.workflow import TriageGraph
+from app.llm.chat_adapter import LLMClientChatModel
+from app.llm.mock_client import MockLLM
+from app.main import app, get_orchestrator
+
+
+@pytest.fixture
+def settings() -> Settings:
+    # Explicit values: tests must never depend on a developer's local .env
+    return Settings(_env_file=None, llm_provider="mock", max_agent_steps=4)
+
+
+@pytest.fixture
+def make_orch(settings):
+    def make(llm):  # llm: any of our simple LLMClients (MockLLM, ScriptedLLM, ...)
+        return TriageGraph(LLMClientChatModel(client=llm), settings)
+
+    return make
+
+
+@pytest.fixture
+def orch(make_orch):
+    return make_orch(MockLLM())
+
+
+@pytest.fixture
+def client(orch):
+    app.dependency_overrides[get_orchestrator] = lambda: orch
+    yield TestClient(app)
+    app.dependency_overrides.clear()

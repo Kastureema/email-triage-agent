@@ -1,0 +1,13 @@
+services:
+  api:
+    build: .
+    ports: ["8000:8000"]
+    env_file: [.env]            # cp .env.example .env first (default provider: offline mock)
+    environment:
+      DATABASE_PATH: /data/triage.db
+    volumes:
+      - triage-data:/data       # approval state survives `docker compose down` / restarts
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # reach Ollama on the host: LLM_BASE_URL=http://host.docker.internal:11434/v1
+volumes:
+  triage-data:
