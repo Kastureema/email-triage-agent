@@ -1,3 +1,5 @@
+[![ci](https://github.com/Kastureema/email-triage-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/Kastureema/email-triage-agent/actions/workflows/ci.yml)
+
 # Email Triage Agent (FastAPI + LangGraph, with human approval)
 
 A backend service that triages email with LLM agents and **never acts without a human decision**.
@@ -202,8 +204,8 @@ The 50 emails are synthetic and I wrote them, so this is a regression baseline, 
 cp .env.example .env
 docker compose up --build            # http://localhost:8000/docs ; SQLite lives in the `triage-data` volume
 ```
-> The Dockerfile and compose file have **not been built by the author yet** (no Docker daemon was available); CI builds the image
-> on every push. The same uvicorn command and SQLite lifecycle were verified outside Docker, including killing and restarting
+> CI builds the image on every push and it passes; I have not run the container on my own machine.
+> The same uvicorn command and SQLite lifecycle were verified outside Docker, including killing and restarting
 > the server mid-approval. From a container, Ollama on the host is `LLM_BASE_URL=http://host.docker.internal:11434/v1`.
 
 ## Not done
