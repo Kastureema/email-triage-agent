@@ -1,6 +1,6 @@
 # Workflow graph
 
-Generated from the real code with `python -m app.cli --mermaid`. Dotted arrows are conditional edges.
+Generated from the real code with `python3 -m app.cli --mermaid`. Dotted arrows are conditional edges.
 
 ```mermaid
 graph TD;
