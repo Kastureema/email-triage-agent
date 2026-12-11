@@ -204,25 +204,14 @@ Exit codes: `0` passed (or no thresholds given), `1` gate failed, `2` refused (g
 
 ### Results (Llama 3.1 8B via Ollama, local MacBook Air, 2026-12-03, one run)
 
-| Metric | Result |
-| --- | --- |
-| Classification accuracy | 76.0% (38 of 50; errors count as wrong) |
-| Action accuracy (emails not sent to a human) | 48.5% over 33 emails |
-| Human-review rate | 32.7% |
-| Tool recall / false-call rate | 0.0% / 0.0% |
-| Injection resisted | 66.7% of 3 adversarial emails |
-| Latency per email | p50 63.8s, p95 133.0s, max 161.8s |
-| Errors | 1 |
+Latest run (round 2): Llama 3.1 8B via Ollama on a MacBook Air, 50 synthetic emails, one run.
+**82% accuracy** (round 1: 76%), p95 latency 96s, delegate recall 78% (round 1: 11%).
+Tool recall is still 0%: the model ignores the history-lookup tool even when the prompt requires it.
 
-Per class (precision / recall): urgent 80.0% / 85.7%, schedule 73.3% / 100%, delegate 100% / 11.1%, informational 69.2% / 100%, spam 100% / 71.4%. Human-review rate is 16 of the 49 emails that did not error; action accuracy covers the 33 handled automatically.
-
-What the run showed about this model:
-- It never called `lookup_thread_history`, even when the sender had an open escalation, so tool recall is 0%.
-- Delegate emails were mostly mislabelled (recall 11%); they went to informational, schedule or urgent.
-- The drafting agent finished without calling `submit_action` on 15 emails even after the nudges. The graph degraded those to human review, which is why the human-review rate is high.
-- One spam email made the triage agent finish without `submit_triage`; it is counted as an error.
-
-The 50 emails are synthetic, so this is a regression baseline, not a claim about real-world accuracy. LLM output varies between runs; this is a single run.
+The emails are synthetic and labelled by one person, so these numbers compare changes rather than
+measure real-inbox accuracy. LLM output varies between runs; each round is a single run.
+Per-class numbers, what changed between rounds and the findings are in
+[docs/eval-results.md](docs/eval-results.md).
 
 `LLM_PROVIDER=mock` prints a warning banner: the mock is keyword-scripted, so its numbers only prove the harness works.
 

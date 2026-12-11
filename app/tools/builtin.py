@@ -7,6 +7,7 @@ Neither can send anything: the only side effect is the `execute` node, after hum
 from __future__ import annotations
 
 import datetime as dt
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -64,6 +65,16 @@ class SubmitTriageArgs(BaseModel):
 
 
 # ---------------------------------------------- action (drafting output AND the gated final call)
+# Text that is an instruction to the model or a fill-in-the-blank, not something a person can be sent.
+_PLACEHOLDER = re.compile(
+    r"check_calendar|lookup_thread_history|submit_action|submit_triage"  # tool names leaking into the output
+    r"|^\s*call\b"                                                      # "Call check_calendar first..."
+    r"|\[[^\]]*\]|\{\{.*?\}\}|<[a-z][a-z _-]*>"                        # [Your Name], {{date}}, <name>
+    r"|\b(?:TBD|TODO|placeholder|lorem ipsum)\b",
+    re.I,
+)
+
+
 class ActionArgs(BaseModel):
     action_type: Literal["reply", "schedule", "delegate", "archive", "ignore"]
     draft: str | None = Field(default=None, description="Reply text. Required when action_type=reply")
@@ -85,6 +96,15 @@ class ActionArgs(BaseModel):
         missing = [f for f in need if not getattr(self, f)]
         if missing:
             raise ValueError(f"action_type={self.action_type!r} requires: {', '.join(missing)}")
+        for f in ("draft", "time_suggestion", "assignee", "note"):
+            v = getattr(self, f)
+            if v and _PLACEHOLDER.search(v):
+                raise ValueError(
+                    f"{f} looks like an instruction or a placeholder ({v[:60]!r}). Write the real text a person "
+                    "would receive: no tool names, no [brackets], no TBD."
+                )
+        if self.action_type == "schedule" and not re.search(r"\d", self.time_suggestion or ""):
+            raise ValueError("time_suggestion must contain a concrete date and slot, e.g. '2026-03-10 14:00-15:00'")
         return self
 
     def to_action(self) -> ProposedAction:

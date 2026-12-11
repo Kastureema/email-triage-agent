@@ -26,6 +26,7 @@ from typing import Annotated, Any, Awaitable, Callable, TypedDict
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import StructuredTool
+from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 from pydantic import TypeAdapter
@@ -109,7 +110,7 @@ class TriageGraph:
                     submit_name="submit_action", submit_schema=ActionArgs,
                     submit_description="Submit the final proposed action. Call exactly once, when you are done.",
                     recursion_limit=limit)
-            except AgentError as e:  # degrade safely: a human takes it
+            except (AgentError, GraphRecursionError) as e:  # failed or looped past the step cap: degrade safely, a human takes it
                 log.warning("drafting failed: %s", e)
                 return {"needs_review": True, "note": f"Drafting agent failed ({e}); routed to a human."}
             return {"drafted": action, "trace": trace}
