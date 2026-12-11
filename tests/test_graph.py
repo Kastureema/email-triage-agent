@@ -224,3 +224,25 @@ async def test_stateless_triage_has_no_pause_and_no_side_effect(cfg):
     r = await TriageGraph(LLMClientChatModel(client=llm), cfg, None, send).triage(EMAIL)
     assert r.classification == "urgent" and r.research_invoked and r.proposed_action.type == "reply"
     assert sent == [] and llm.turns == []
+
+
+async def test_placeholder_draft_is_returned_to_the_model_to_fix(cfg):
+    bad = dict(REPLY, draft="Call check_calendar first to find a time")  # an instruction, not a reply
+    svc, llm = await open_svc(cfg, flow(action=bad) + [call("submit_action", **REPLY)])
+    try:
+        r = await svc.submit(EMAIL)
+        assert r["proposal"].proposed_action.draft == "On it."
+        assert any("placeholder" in m["content"] for m in llm.seen[-1] if m["role"] == "tool")
+    finally:
+        await svc.close()
+
+
+async def test_drafting_agent_that_loops_forever_degrades_to_a_human(cfg):
+    loop = [call("check_calendar", date="2026-03-10")] * 60  # never submits; hits the recursion limit
+    svc, _ = await open_svc(cfg, flow(draft=False) + loop)
+    try:
+        r = await svc.submit(EMAIL)
+        assert r["status"] == "pending_approval"
+        assert r["proposal"].needs_human_review and r["proposal"].proposed_action.type == "delegate"
+    finally:
+        await svc.close()
