@@ -10,8 +10,10 @@ or rejects over HTTP, and only then does the side effect run.
 Models are swappable by config: Ollama, DeepSeek, OpenAI or any OpenAI-compatible host. There is also an offline **mock**
 model: a scripted stand-in, not intelligence.
 
-> **Scope:** the "send" is simulated: approved actions are written to an `outbox` table; there is no Gmail/SMTP
-> integration. The eval set is 50 *synthetic* emails. There is no auth yet (see Security).
+> **A learning project.** I built this to understand how tool-calling agents are orchestrated, how a human-approval step works,
+> and how output quality is measured. The send is simulated (approved actions go to an `outbox` table; no Gmail/SMTP), the eval
+> set is 50 synthetic emails, and reviewer authentication is a plain API key (see Security). Treat the results as a way to
+> compare changes, not as production numbers.
 
 ## Architecture
 
@@ -55,6 +57,7 @@ A step-by-step Swagger walkthrough with real requests and responses: [docs/appro
   because a resumed node re-runs from its top, so a side effect next to `interrupt()` could run twice.
 - **One decision per run.** Claiming a run is an atomic `UPDATE ... WHERE status='pending_approval'`; the `outbox` primary key makes the send idempotent.
 - **A human edit replaces the model's action.** Edits are validated before the workflow resumes; a bad edit leaves the run waiting.
+- **The approver is the key, not the request.** `reviewer` is taken from the `X-API-Key` header; a reviewer name in the body is refused.
 - **Weak models are handled, not trusted.** Invalid tool arguments go back to the model with the exact reason. Prose answers and broken
   tool JSON get two nudges, then the run fails loudly. If only the drafting agent fails, the email degrades to a human instead of failing.
 - **Crash recovery.** On startup, runs left half-way are reconciled against the checkpoint.
@@ -92,16 +95,19 @@ A step-by-step Swagger walkthrough with real requests and responses: [docs/appro
 | `POST /api/runs` | Triage an email. Returns the proposal with `status: pending_approval`. Nothing is sent. |
 | `GET /api/runs?status=pending_approval` | The review queue |
 | `GET /api/runs/{id}` | One run: status, proposal, decision |
-| `POST /api/runs/{id}/decision` | `{"decision": "approve"\|"edit"\|"reject", "reviewer": "...", "comment": "", "action": {...}}` (`action` required for `edit`). 409 if already decided, 422 if invalid |
+| `POST /api/runs/{id}/decision` | `{"decision": "approve"\|"edit"\|"reject", "comment": "", "action": {...}}` (`action` required for `edit`). The reviewer is taken from your API key. 401 without a valid key, 409 if already decided, 422 if invalid |
 | `GET /api/outbox` | What has actually been "sent" (simulated) |
 | `POST /api/triage`, `/api/triage/batch` | Same agents and gate, no approval step and no side effects (used by the eval) |
 | `GET /health` | Liveness |
 
+Every endpoint except `/health` and `/api/emails` needs an `X-API-Key` header.
+
 ```bash
-curl -s -XPOST localhost:8000/api/runs -H 'content-type: application/json' -d @email.json   # body: see docs/approval-flow.md -> {"id": "...", "status": "pending_approval", ...}
-curl -s -XPOST localhost:8000/api/runs/<id>/decision -H 'content-type: application/json' \
-     -d '{"decision":"approve","reviewer":"alice"}'
+curl -s -XPOST localhost:8000/api/runs -H "X-API-Key: $KEY" -H 'content-type: application/json' -d @email.json
+curl -s -XPOST localhost:8000/api/runs/<id>/decision -H "X-API-Key: $KEY" -H 'content-type: application/json' \
+     -d '{"decision":"approve"}'
 ```
+The first call returns `{"id": "...", "status": "pending_approval", ...}`; example bodies are in [docs/approval-flow.md](docs/approval-flow.md).
 States: `running` → `pending_approval` → (`deciding`) → `executed` | `rejected`; `failed` if the model backend errored.
 
 ## Which file does what
@@ -115,6 +121,7 @@ States: `running` → `pending_approval` → (`deciding`) → `executed` | `reje
 | `app/workflow/service.py` | `TriageService`: submit / decide / crash recovery; opens the SQLite checkpointer |
 | `app/workflow/store.py` | SQLite tables `runs` and `outbox`; atomic claim; idempotent send |
 | `app/main.py` | FastAPI app and endpoints |
+| `app/auth.py` | API-key authentication: the reviewer's identity comes from `X-API-Key` (`REVIEWER_KEYS` in `.env`) |
 | `app/llm/factory.py` | **Only** place provider differences live (Ollama / DeepSeek / OpenAI / mock) |
 | `app/llm/mock_client.py`, `chat_adapter.py` | Offline scripted model, and the adapter that lets it and test doubles act as LangChain chat models |
 | `app/config.py`, `schemas.py`, `data.py` | Settings, Pydantic models, sample inbox |
@@ -136,6 +143,14 @@ python3 -m pytest -q                  # no network needed (also: make test)
 python3 -m app.cli                    # watch every tool call
 python3 -m uvicorn app.main:app --reload    # http://localhost:8000/docs
 ```
+
+The API needs a reviewer key. Generate one, add `REVIEWER_KEYS=yourname:<key>` to `.env`, and restart the server (`--reload` does not watch `.env`):
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+In Swagger, click **Authorize** and paste the key. Without any configured key, protected endpoints return `503`.
 
 ## Using a real model (no OpenAI required)
 
@@ -168,6 +183,8 @@ python3 -m pytest -q tests/test_graph.py -v
 | `test_approval.py` | Nothing sent before a decision; approve / reject / edit; 409 on double decision; 5 concurrent decisions → exactly 1 send; survives restart; crash recovery; failed model → `failed`; HTTP codes |
 | `test_wire_format.py` | Real `ChatOpenAI` ↔ fake OpenAI-compatible server: tool schemas out, tool results back, malformed JSON recovery |
 | `test_evals.py` | Dataset valid and in sync with its generator; metric math; the gate (boundaries, each dimension, NaN latency); runner exit codes 0/1/2 |
+| `test_auth.py` | Missing or wrong key → 401; no configured keys → 503; `/health` and `/api/emails` stay open; the reviewer comes from the key and a reviewer in the body is refused |
+| `test_action_validation.py` | Placeholder drafts (tool names, `[brackets]`, `TBD`) are rejected; a schedule needs a concrete date and slot; the triage prompt requires the lookup |
 | `test_providers.py`, `test_api.py` | Provider config and error messages; stateless endpoints |
 
 I checked that the tests can fail by breaking each safeguard on purpose (the gate, the approval branch, the human edit, nudging,
@@ -200,9 +217,9 @@ make eval MIN_ACCURACY=0.75 MAX_P95=120  # override the thresholds
 python3 -m evals.run --min-accuracy 0.70 --max-p95 150 --max-errors 1   # same thing, without make
 ```
 Exit codes: `0` passed (or no thresholds given), `1` gate failed, `2` refused (gating on the mock provider is meaningless;
-`--allow-mock` exists only to test the gate itself). The defaults (0.70 accuracy, 150s p95) sit a little below one real run on Llama 3.1 8B (see Results); LLM output varies run to run, so re-measure when you change model or hardware. CI does not run the gate because CI has no model; it runs on your machine against Ollama (or a hosted model).
+`--allow-mock` exists only to test the gate itself). The defaults (0.70 accuracy, 150s p95) sit a little below the first real run on Llama 3.1 8B (see Results); LLM output varies run to run, so re-measure when you change model or hardware. CI does not run the gate because CI has no model; it runs on your machine against Ollama (or a hosted model).
 
-### Results (Llama 3.1 8B via Ollama, local MacBook Air, 2026-12-03, one run)
+### Results (Llama 3.1 8B via Ollama, local MacBook Air, two rounds)
 
 Latest run (round 2): Llama 3.1 8B via Ollama on a MacBook Air, 50 synthetic emails, one run.
 **82% accuracy** (round 1: 76%), p95 latency 96s, delegate recall 78% (round 1: 11%).
@@ -215,18 +232,23 @@ Per-class numbers, what changed between rounds and the findings are in
 
 `LLM_PROVIDER=mock` prints a warning banner: the mock is keyword-scripted, so its numbers only prove the harness works.
 
-## Docker
-```bash
-cp .env.example .env
-docker compose up --build            # http://localhost:8000/docs ; SQLite lives in the `triage-data` volume
-```
-> CI builds the Docker image on every push and it passes (see the badge); I have not run the container on my own machine. The same uvicorn command and SQLite lifecycle were verified outside Docker, including killing and restarting the server mid-approval. From a container, Ollama on the host is `LLM_BASE_URL=http://host.docker.internal:11434/v1`.
+## How it was built
+
+1. Built the workflow against a scripted mock model, so the logic could be tested offline.
+2. Added the approval pause, SQLite checkpoints and the outbox, and walked the flow by hand in Swagger ([docs/approval-flow.md](docs/approval-flow.md)).
+3. Wrote a 50-email eval set and ran it on a real local model (Llama 3.1 8B): 76% accuracy.
+4. Read the failures (the lookup tool never used, delegate emails missed, drafts failing), changed the prompts and added output checks, and re-ran: 82%.
+5. The lookup instruction was still ignored. The next fix is to run the lookup in code, which is not built.
+6. Added API-key authentication so the approver's identity comes from the key, and checked it with seven requests ([docs/approval-flow.md](docs/approval-flow.md), section 10).
+
+Numbers and findings: [docs/eval-results.md](docs/eval-results.md).
 
 ## Not done
-MCP server for the tools, real Gmail/SMTP send, authentication, Postgres, a review UI.
+An MCP server for the tools (future scope), a check that ties allowed actions to the label, a code-run history lookup, real Gmail/SMTP send, Postgres, a review UI. A Dockerfile and compose file are in the repo and CI builds the image, but I have not run the container myself.
 
 ## Security notes
 - Never commit `.env`; rotate any key that was ever committed.
 - Email bodies are untrusted input reaching models that have tools. Prompts treat them as data, the tool surface is small, and every
   action sits behind human approval. This lowers risk; it does not make prompt injection impossible.
-- **No authentication** yet: `reviewer` is a client-supplied string, not an identity. Do not expose this service publicly as-is.
+- Reviewers authenticate with an API key (`REVIEWER_KEYS`); the approver recorded in the outbox comes from the key, not the request. Keys are plain text in `.env` and there are no roles, so do not expose this publicly.
+- **Changing a key:** keys are read at startup. To rotate, add the new key next to the old one (`alice:<old>,alice:<new>`), restart, switch clients over, then remove the old key and restart. In production I would keep keys in a secrets manager, store hashes, reload without a restart, and use SSO instead of shared keys.

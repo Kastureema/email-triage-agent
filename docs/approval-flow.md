@@ -18,6 +18,8 @@ GET  /api/outbox                -> the simulated sends
 
 Run statuses: `pending_approval`, `executed`, `rejected`, `failed`.
 
+Every call except `/health` and `/api/emails` needs an `X-API-Key` header (section 2). The reviewer's identity comes from that key.
+
 ## 2. Start the server
 
 ```bash
@@ -25,7 +27,17 @@ source .venv/bin/activate
 python -m uvicorn app.main:app --reload
 ```
 
-Open `http://localhost:8000/docs`. For each call: expand the endpoint, click **Try it out**, paste the body, click **Execute**. The four sample emails below are also returned by `GET /api/emails`.
+Reviewers authenticate with an API key. Generate one and add it to `.env` as `REVIEWER_KEYS=<name>:<key>` (the name is the identity recorded as the approver):
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Restart the server after editing `.env`; `--reload` does not watch it. Then open `http://localhost:8000/docs`, click **Authorize** at the top right, and paste the key. Without it, every call below except `/api/emails` returns `401`.
+
+For each call: expand the endpoint, click **Try it out**, paste the body, click **Execute**. The four sample emails below are also returned by `GET /api/emails`.
+
+The responses in sections 3 to 7 were captured before authentication was added. Their shapes are unchanged; `reviewer` in a response is now the identity tied to the key.
 
 ## 3. Submit emails (`POST /api/runs`)
 
@@ -258,7 +270,7 @@ Copy the `id` from each response; the next calls use it. Below, run ids are shor
 
 ## 5. Decide (`POST /api/runs/{id}/decision`)
 
-The body has `decision` (`approve`, `edit` or `reject`), `reviewer`, an optional `comment`, and, **only for `edit`**, an `action`. In Swagger, delete the pre-filled `"action": {}` line for approve and reject.
+The body has `decision` (`approve`, `edit` or `reject`), an optional `comment`, and, **only for `edit`**, an `action`. The reviewer is taken from your API key, so do not send one. In Swagger, delete the pre-filled `"action": {}` line for approve and reject.
 
 ### 5.1 Approve
 
@@ -267,7 +279,6 @@ The body has `decision` (`approve`, `edit` or `reject`), `reviewer`, an optional
 ```json
 {
   "decision": "approve",
-  "reviewer": "kastureema",
   "comment": "looks good"
 }
 ```
@@ -310,7 +321,6 @@ Response `200`, `status` is now `executed`:
 ```json
 {
   "decision": "reject",
-  "reviewer": "kastureema",
   "comment": "newsletter, nothing to do"
 }
 ```
@@ -354,7 +364,6 @@ Send a corrected action. It needs a `type`; the other fields depend on it (`repl
 ```json
 {
   "decision": "edit",
-  "reviewer": "kastureema",
   "comment": "send to the recruiting lead",
   "action": {
     "type": "delegate",
@@ -402,8 +411,7 @@ Response `200`, `status` is `executed` and the outbox row holds the **edited** a
 
 ```json
 {
-  "decision": "approve",
-  "reviewer": "kastureema"
+  "decision": "approve"
 }
 ```
 
@@ -428,7 +436,6 @@ One decision per run is enforced by an atomic database update, so two clicks or 
 ```json
 {
   "decision": "edit",
-  "reviewer": "kastureema",
   "action": {
     "type": "reply"
   }
@@ -492,6 +499,44 @@ Fix: delete the `action` line, or give it a `type`.
 }
 ```
 
+### 6.5 A missing or wrong API key
+
+Any protected endpoint without a valid `X-API-Key` returns `401`, and nothing changes:
+
+```json
+{
+  "detail": "Missing or invalid API key"
+}
+```
+
+If `REVIEWER_KEYS` is not set at all, protected endpoints return `503` instead, so an unconfigured server stays locked:
+
+```json
+{
+  "detail": "Authentication is not configured: set REVIEWER_KEYS in .env and restart"
+}
+```
+
+### 6.6 A reviewer name in the body
+
+The reviewer is never taken from the request. Sending one returns `422` and the run stays `pending_approval`:
+
+```json
+{
+  "detail": [
+    {
+      "type": "extra_forbidden",
+      "loc": [
+        "body",
+        "reviewer"
+      ],
+      "msg": "Extra inputs are not permitted",
+      "input": "someone-else"
+    }
+  ]
+}
+```
+
 ## 7. List runs and the outbox
 
 `GET /api/runs` lists every run; add `?status=pending_approval` to filter. `GET /api/outbox` shows what "would have been sent": one row per approved or edited run, none for the rejected one. Response `200`:
@@ -529,3 +574,65 @@ State is saved to SQLite when the run pauses. To see it: submit an email, stop t
 ## 9. Not shown here
 
 The policy gate routes an urgent or delegate email with confidence below 0.75 straight to a human without calling the drafting model. The scripted mock never returns a confidence that low, so you cannot trigger it in Swagger with the mock. It is covered by the gate tests and will appear with a real model on ambiguous emails (`needs_human_review: true` in the proposal).
+
+## 10. Authentication checks
+
+Run against the mock model with `REVIEWER_KEYS=kastureema:<key>` in `.env`. Start the server in one terminal:
+
+```bash
+LLM_PROVIDER=mock python3 -m uvicorn app.main:app
+```
+
+In a second terminal, load the key from `.env` and fetch a sample email:
+
+```bash
+KEY=$(grep '^REVIEWER_KEYS=' .env | cut -d: -f2)
+E=$(curl -s localhost:8000/api/emails | python3 -c "import sys,json; print(json.dumps(json.load(sys.stdin)[0]))")
+```
+
+**1. No key.** Result: `401`.
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" localhost:8000/api/runs
+```
+
+**2. Wrong key.** Result: `401`.
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" localhost:8000/api/runs -H "X-API-Key: wrong"
+```
+
+**3. Open endpoints, no key.** Result: `200` and `200`.
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" localhost:8000/health
+curl -s -o /dev/null -w "%{http_code}\n" localhost:8000/api/emails
+```
+
+**4. Create a run with the key.** Result: `201`, status `pending_approval`. Copy the `id`.
+
+```bash
+curl -s -XPOST localhost:8000/api/runs -H "X-API-Key: $KEY" -H 'content-type: application/json' -d "$E"
+```
+
+**5. Try to name a reviewer in the body.** Result: `422`, `extra_forbidden`. The run stays pending.
+
+```bash
+curl -s -XPOST localhost:8000/api/runs/<id>/decision -H "X-API-Key: $KEY" -H 'content-type: application/json' -d '{"decision":"approve","reviewer":"someone-else"}'
+```
+
+**6. Approve with the key only.** Result: `200`, status `executed`.
+
+```bash
+curl -s -XPOST localhost:8000/api/runs/<id>/decision -H "X-API-Key: $KEY" -H 'content-type: application/json' -d '{"decision":"approve"}'
+```
+
+**7. Read the outbox.** Result: `200`, and the newest row has `approved_by` set to `kastureema`, the identity tied to the key.
+
+```bash
+curl -s localhost:8000/api/outbox -H "X-API-Key: $KEY"
+```
+
+The approver is taken from the key, never from the request. With no keys configured, protected endpoints return `503`. An automated test covers that case.
+
+![Server log for the checks](images/auth-checks.png)
