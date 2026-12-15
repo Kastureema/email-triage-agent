@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     review_confidence_threshold: float = 0.75
     database_path: str = "data/triage.db"
     human_reviewer: str = "you@company.com"
+    reviewer_keys: str = ""  # "identity:key,identity:key"; empty = every protected endpoint answers 503
     cors_origins: str = "http://localhost:5173"  # comma-separated
 
 

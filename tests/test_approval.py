@@ -5,6 +5,7 @@ import asyncio
 import httpx
 import pytest
 
+from app.auth import get_reviewer_keys
 from app.data import SAMPLE_EMAILS
 from app.llm.chat_adapter import LLMClientChatModel
 from app.llm.mock_client import MockLLM
@@ -135,7 +136,9 @@ async def test_failed_model_marks_run_failed_not_pending(settings, db_path):
 @pytest.fixture
 async def c(svc):
     app.dependency_overrides[get_service] = lambda: svc
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as client:
+    app.dependency_overrides[get_reviewer_keys] = lambda: {"alice-key": "alice", "bob-key": "bob"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t",
+                                 headers={"X-API-Key": "alice-key"}) as client:
         yield client
     app.dependency_overrides.clear()
 
@@ -151,29 +154,29 @@ async def test_http_happy_path(c):
     assert (await c.get("/api/outbox")).json() == []
     pend = (await c.get("/api/runs", params={"status": "pending_approval"})).json()
     assert [x["id"] for x in pend] == [rid]
-    d = await c.post(f"/api/runs/{rid}/decision", json={"decision": "approve", "reviewer": "alice"})
+    d = await c.post(f"/api/runs/{rid}/decision", json={"decision": "approve"})
     assert d.status_code == 200 and d.json()["status"] == "executed"
     assert len((await c.get("/api/outbox")).json()) == 1
 
 
 async def test_http_error_codes(c):
     assert (await c.get("/api/runs/nope")).status_code == 404
-    assert (await c.post("/api/runs/nope/decision", json={"decision": "approve", "reviewer": "a"})).status_code == 404
+    assert (await c.post("/api/runs/nope/decision", json={"decision": "approve"})).status_code == 404
     rid = (await c.post("/api/runs", json=email_json())).json()["id"]
-    assert (await c.post(f"/api/runs/{rid}/decision", json={"decision": "edit", "reviewer": "a"})).status_code == 422
-    assert (await c.post(f"/api/runs/{rid}/decision", json={"decision": "reject", "reviewer": "a"})).status_code == 200
-    assert (await c.post(f"/api/runs/{rid}/decision", json={"decision": "approve", "reviewer": "a"})).status_code == 409
+    assert (await c.post(f"/api/runs/{rid}/decision", json={"decision": "edit"})).status_code == 422
+    assert (await c.post(f"/api/runs/{rid}/decision", json={"decision": "reject"})).status_code == 200
+    assert (await c.post(f"/api/runs/{rid}/decision", json={"decision": "approve"})).status_code == 409
     assert (await c.get("/api/outbox")).json() == []
 
 
 async def test_http_edit_with_typed_action(c):
     rid = (await c.post("/api/runs", json=email_json())).json()["id"]
     d = await c.post(f"/api/runs/{rid}/decision", json={
-        "decision": "edit", "reviewer": "a", "action": {"type": "reply", "draft": "hi there"}})
+        "decision": "edit", "action": {"type": "reply", "draft": "hi there"}})
     assert d.status_code == 200
     assert "hi there" in (await c.get("/api/outbox")).json()[0]["action_json"]
     bad = (await c.post("/api/runs", json=email_json(1))).json()["id"]
-    r = await c.post(f"/api/runs/{bad}/decision", json={"decision": "edit", "reviewer": "a", "action": {"type": "explode"}})
+    r = await c.post(f"/api/runs/{bad}/decision", json={"decision": "edit", "action": {"type": "explode"}})
     assert r.status_code == 422
 
 
@@ -182,3 +185,25 @@ async def test_outbox_send_is_idempotent_per_run(svc):
     await svc.store.send("r1", "e1", {"type": "archive"}, "b")  # replayed (e.g. retried resume)
     box = await svc.outbox()
     assert len(box) == 1 and box[0]["approved_by"] == "a"
+
+
+# --- who is the reviewer? (identity comes from the API key) ---------------------------------------------------
+async def test_http_reviewer_comes_from_the_key_not_the_body(c):
+    rid = (await c.post("/api/runs", json=email_json())).json()["id"]
+    d = await c.post(f"/api/runs/{rid}/decision", json={"decision": "approve"}, headers={"X-API-Key": "bob-key"})
+    assert d.status_code == 200 and d.json()["reviewer"] == "bob"
+    assert (await c.get("/api/outbox")).json()[0]["approved_by"] == "bob"
+
+
+async def test_http_a_reviewer_name_in_the_body_is_refused(c):
+    rid = (await c.post("/api/runs", json=email_json())).json()["id"]
+    r = await c.post(f"/api/runs/{rid}/decision", json={"decision": "approve", "reviewer": "ceo@company.com"})
+    assert r.status_code == 422
+    assert (await c.get("/api/outbox")).json() == []  # nothing was sent
+
+
+async def test_http_decision_without_a_key_changes_nothing(c):
+    rid = (await c.post("/api/runs", json=email_json())).json()["id"]
+    r = await c.post(f"/api/runs/{rid}/decision", json={"decision": "approve"}, headers={"X-API-Key": "nope"})
+    assert r.status_code == 401
+    assert (await c.get(f"/api/runs/{rid}")).json()["status"] == "pending_approval"

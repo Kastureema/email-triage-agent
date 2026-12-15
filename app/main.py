@@ -7,9 +7,10 @@ from functools import lru_cache
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from .agent.subagents import AgentError
+from .auth import current_reviewer, get_reviewer_keys
 from .graph.workflow import TriageGraph
 from .config import get_settings
 from .data import SAMPLE_EMAILS
@@ -22,12 +23,14 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if not get_reviewer_keys():
+        logging.getLogger(__name__).warning("REVIEWER_KEYS is empty: protected endpoints will answer 503 until you set it")
     app.state.service = await TriageService.open(settings, build_chat_model(settings))
     yield
     await app.state.service.close()
 
 
-app = FastAPI(title="Email Triage Agent", version="0.5.0", lifespan=lifespan)
+app = FastAPI(title="Email Triage Agent", version="0.6.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[o.strip() for o in settings.cors_origins.split(",") if o.strip()],
@@ -52,7 +55,7 @@ def list_emails() -> list[Email]:
     return SAMPLE_EMAILS
 
 
-@app.post("/api/triage", response_model=TriageResult)
+@app.post("/api/triage", response_model=TriageResult, dependencies=[Depends(current_reviewer)])
 async def triage(email: Email, orch=Depends(get_orchestrator)) -> TriageResult:
     try:
         return await orch.triage(email)
@@ -73,7 +76,7 @@ class BatchItem(BaseModel):
     error: str | None = None
 
 
-@app.post("/api/triage/batch", response_model=list[BatchItem])
+@app.post("/api/triage/batch", response_model=list[BatchItem], dependencies=[Depends(current_reviewer)])
 async def triage_batch(req: BatchRequest, orch=Depends(get_orchestrator)) -> list[BatchItem]:
     emails = req.emails or SAMPLE_EMAILS
     gate = asyncio.Semaphore(3)  # bound concurrent LLM calls
@@ -107,24 +110,25 @@ class RunView(BaseModel):
 
 
 class DecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # a client-supplied "reviewer" is refused: identity comes from the API key
+
     decision: str  # approve | edit | reject
-    reviewer: str
     comment: str = ""
     action: ProposedAction | None = None
 
 
-@app.post("/api/runs", response_model=RunView, status_code=201)
+@app.post("/api/runs", response_model=RunView, status_code=201, dependencies=[Depends(current_reviewer)])
 async def create_run(email: Email, svc: TriageService = Depends(get_service)):
     """Triage an email; the proposal then WAITS for POST /api/runs/{id}/decision. Nothing is sent yet."""
     return await svc.submit(email)
 
 
-@app.get("/api/runs", response_model=list[RunView])
+@app.get("/api/runs", response_model=list[RunView], dependencies=[Depends(current_reviewer)])
 async def list_runs(status: str | None = None, svc: TriageService = Depends(get_service)):
     return await svc.list(status)
 
 
-@app.get("/api/runs/{run_id}", response_model=RunView)
+@app.get("/api/runs/{run_id}", response_model=RunView, dependencies=[Depends(current_reviewer)])
 async def get_run(run_id: str, svc: TriageService = Depends(get_service)):
     try:
         return await svc.get(run_id)
@@ -133,9 +137,11 @@ async def get_run(run_id: str, svc: TriageService = Depends(get_service)):
 
 
 @app.post("/api/runs/{run_id}/decision", response_model=RunView)
-async def decide(run_id: str, req: DecisionRequest, svc: TriageService = Depends(get_service)):
+async def decide(run_id: str, req: DecisionRequest, reviewer: str = Depends(current_reviewer),
+                 svc: TriageService = Depends(get_service)):
+    """The reviewer is whoever owns the X-API-Key, not anything in the body."""
     try:
-        return await svc.decide(run_id, Decision(**req.model_dump()))
+        return await svc.decide(run_id, Decision(**req.model_dump(), reviewer=reviewer))
     except RunNotFound:
         raise HTTPException(404, "run not found")
     except RunConflict as e:
@@ -144,7 +150,7 @@ async def decide(run_id: str, req: DecisionRequest, svc: TriageService = Depends
         raise HTTPException(422, str(e))
 
 
-@app.get("/api/outbox")
+@app.get("/api/outbox", dependencies=[Depends(current_reviewer)])
 async def outbox(svc: TriageService = Depends(get_service)):
     """What has actually been 'sent' (simulated). Only approved/edited runs ever appear here."""
     return await svc.outbox()
